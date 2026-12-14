@@ -5,6 +5,7 @@ import QRCode from 'qrcode';
 import { crearSincronizador } from './sync.js';
 import { crearTemporada } from './temporada.js';
 import { crearFinTemporada } from './fin-temporada.js';
+import { crearEnvioInvitaciones, textoInvitacion } from './invitar.js';
 import './pwa.js';
 import './club.css';
 
@@ -26,6 +27,8 @@ const ROLES = { delegado: 'Delegado/a', entrenador: 'Entrenador/a', admin: 'Admi
 if (URL_SB && CLAVE_SB) iniciar(createClient(URL_SB, CLAVE_SB));
 
 function iniciar(sb) {
+  const enviarInvitacion = crearEnvioInvitaciones(URL_SB, CLAVE_SB);
+  const urlApp = () => location.origin + location.pathname;
   const S = { sesion: null, equipos: [], adminDe: [], clubes: {}, invitaciones: [], miembros: [], aceptadas: false };
   let sinc = null;
   let equipoSinc = null;
@@ -298,7 +301,7 @@ function iniciar(sb) {
 
     h += `<form class="club-form" data-club="${clubId}" data-form="invitar">
       <strong>Invitar a una persona</strong>
-      <p class="nota">Cuando entre en la app con este email, quedará dada de alta en el equipo.</p>
+      <p class="nota">Le llegará un correo con un botón y un código para entrar. Al entrar con ese email quedará dada de alta en el equipo.</p>
       <div class="club-campos">
         <input class="entrada" type="email" name="email" id="invEmail-${clubId}" placeholder="email@ejemplo.com" required>
         <select name="equipo" id="invEquipo-${clubId}">${equipos.map((e) => `<option value="${e.id}">${esc(e.nombre)}</option>`).join('')}<option value="">Administración del club</option></select>
@@ -311,7 +314,10 @@ function iniciar(sb) {
     if (pend.length) {
       h += '<strong>Invitaciones pendientes</strong><div class="club-lista">' + pend.map((i) => `
         <div class="club-fila"><span>${esc(i.email)}</span><span class="nota">${esc(nombreEq(i.equipo_id))} · ${esc(ROLES[i.rol])}</span>
-        <button class="btn" data-borrar-inv="${i.id}">Anular</button></div>`).join('') + '</div>';
+        <span class="club-botones"><button class="btn" data-reenviar-inv="${i.id}">Reenviar</button>
+        <button class="btn" data-compartir-inv="${i.id}">Compartir</button>
+        <button class="btn" data-borrar-inv="${i.id}">Anular</button></span></div>`).join('') + '</div>'
+        + '<p class="nota">Si no le llega el correo, que mire en Spam o Promociones. Con «Compartir» le mandas las instrucciones por WhatsApp.</p>';
     }
 
     for (const e of equipos) {
@@ -361,10 +367,15 @@ function iniciar(sb) {
     }
     if (f.dataset.form === 'invitar') {
       const admin = !datos.equipo;
+      const email = datos.email.trim().toLowerCase();
       const { error } = await sb.from('invitaciones').insert({
-        club_id: club, equipo_id: admin ? null : datos.equipo, email: datos.email.trim().toLowerCase(), rol: admin ? 'admin' : datos.rol,
+        club_id: club, equipo_id: admin ? null : datos.equipo, email, rol: admin ? 'admin' : datos.rol,
       });
-      aviso(error ? `No se ha podido invitar: ${error.message}` : `Invitación creada para ${datos.email.trim()}. Avísale de que entre en la app con ese email.`);
+      if (error) aviso(`No se ha podido invitar: ${error.message}`);
+      else {
+        const fallo = await enviarInvitacion(email, urlApp());
+        aviso(fallo ? `Invitación guardada, pero el correo no ha salido: ${fallo}` : `Invitación enviada a ${email}. Si no le llega, que mire en Spam.`);
+      }
     }
     cargar();
   });
@@ -384,6 +395,25 @@ function iniciar(sb) {
       pintar();
       await activarEquipo(S.equipos.find((x) => x.id === t.dataset.activar));
       aviso('Equipo activo cambiado: las fichas y el partido son ahora los de este equipo.');
+      return;
+    }
+    if (t.dataset.reenviarInv) {
+      const inv = S.invitaciones.find((i) => i.id === t.dataset.reenviarInv);
+      if (!inv) return;
+      t.disabled = true;
+      const fallo = await enviarInvitacion(inv.email, urlApp());
+      t.disabled = false;
+      aviso(fallo || `Correo reenviado a ${inv.email}.`);
+      return;
+    }
+    if (t.dataset.compartirInv) {
+      const inv = S.invitaciones.find((i) => i.id === t.dataset.compartirInv);
+      if (!inv) return;
+      const equipo = S.equipos.find((e) => e.id === inv.equipo_id)?.nombre;
+      const text = textoInvitacion({ email: inv.email, club: S.clubes[inv.club_id], equipo, rol: ROLES[inv.rol] || '', url: urlApp() });
+      if (navigator.share) { try { await navigator.share({ text }); } catch { /* cancelado */ } return; }
+      try { await navigator.clipboard.writeText(text); aviso('Instrucciones copiadas: pégalas en WhatsApp.'); }
+      catch { window.open('https://wa.me/?text=' + encodeURIComponent(text), '_blank', 'noopener'); }
       return;
     }
     if (t.dataset.borrarInv) {
